@@ -1,40 +1,49 @@
 # Devir notu — sıradaki adımlar
 
-Branch: `feature/physical-realism` (`main` üzerine kurulu, **push edilmedi**).
+## Şu anki durum (v0.8.0)
 
-## Şu anki durum
-
-- `gr_physics.py`: CUDA gerektirmeyen referans fizik (jeodezik, Novikov–Thorne akısı, g-faktörü, limb darkening, kara cisim → sRGB, gökyüzü dokusu).
-- `gr_raytracer.py`: CUDA çekirdekleri, `Renderer`, CLI, etkileşimli görüntüleyici (eski `gpu_disk_viewer_v062.py` yerine).
-- Doğrulama (hepsi geçiyor, RTX 5060 Laptop, Python 3.13):
-  - `py -3.13 -m unittest test_physics.py test_gpu.py` → 42 test
-  - `py -3.13 gr_raytracer.py --validate` → 9 kontrol
-  - `py -3.13 gr_raytracer.py --benchmark-frames 60` → 1080p'de ~5,6 ms/kare (eski kod 7,1 ms)
+- `gr_physics.py`: CUDA gerektirmeyen referans fizik (jeodezik, ışık yol süresi, Novikov–Thorne akısı, g-faktörü, türbülans deseni, limb darkening, kara cisim → sRGB, bloom, gökyüzü dokusu) ve tabloların satır düzeni (`RayGrid`).
+- `gr_raytracer.py`: CUDA çekirdekleri, `Renderer`, CLI, etkileşimli görüntüleyici.
+- Doğrulama (RTX 5060 Laptop, Python 3.13):
+  - `py -3.13 -m unittest test_physics` → 44 CPU testi (GitHub Actions'ta da çalışır)
+  - `py -3.13 -m unittest test_gpu` → 23 GPU testi
+  - `py -3.13 gr_raytracer.py --validate` → 10 kontrol
 
 ## Çalışma kuralı (bozma)
 
-Yeni fizik önce `gr_physics.py` içinde Python olarak yazılır ve test edilir, GPU'ya **tablo (LUT)** olarak yüklenir, ardından `test_gpu.py` içinde CPU tahmini ile piksel eşlik testi eklenir. Formülü CUDA içinde elle çoğaltma; eski kodun testleri bu yüzden çekirdeği hiç sınamıyordu.
+Yeni fizik önce `gr_physics.py` içinde Python olarak yazılır ve test edilir, GPU'ya **tablo (LUT)** olarak yüklenir, ardından `test_gpu.py` içinde CPU tahmini ile piksel eşlik testi eklenir. Formülü CUDA içinde elle çoğaltma. Zorunlu istisnalar (`RayGrid.position`, `disk_turbulence`, `apply_bloom`) çekirdekte "Mirrors ..." veya "reference" notuyla işaretli ve eşlik testiyle korunuyor.
+
+Kare parametreleri tek yerde, `SCENE_CUDA` içindeki C yapısında tanımlı; NumPy karşılığı `struct_dtype` ile ondan türetiliyor. Yeni parametre için yapıya alan ekleyip `_set_scene` çağrısında doldurmak yeterli.
+
+## Süre ölçerken
+
+Dizüstü GPU'sunun saati 180 MHz ile 3090 MHz arasında değişiyor; aynı kare 1 ms de 3 ms de sürebiliyor. Arka plandaki CPU yükü de görüntüleyicinin FPS'ini birkaç kat oynatıyor. İki sürümü ayrı ayrı değil, ısınmadan sonra aynı süreçte dönüşümlü ölç.
 
 ## Doğrulanmamış olanlar
 
-- Etkileşimli pencere gerçek ekranda denenmedi; yalnızca `SDL_VIDEODRIVER=dummy` ile tüm tuşlar çalıştırıldı ve pencere içeriği PNG olarak incelendi.
-- Python 3.13 dışındaki sürümler ve başka GPU'lar denenmedi.
-- `F12`, ilk karede (henüz render yokken) basılırsa sessizce hiçbir şey yapmaz — zararsız, ama düzeltilebilir.
+- Gerçek pencerede açılış, animasyon, bloom, duraklatma ve kapanış denendi; fareyle sürükleme ve tekerlek elle denenmedi. Tuşların tamamı `SDL_VIDEODRIVER=dummy` ile test ediliyor (`ViewerTests`).
+- Python 3.13 dışındaki sürümler yerelde denenmedi (CI, 3.10 ve 3.13'ü CPU testleriyle sınar). Başka GPU'lar denenmedi.
 
-## Planlanan ama yapılmayan işler (öncelik sırasıyla)
+## Yapılabilecek işler (öncelik sırasıyla)
 
-1. **Yüksek mertebeli görüntülerin çözünürlüğü.** Tablolar `mu`'da düzgün örnekleniyor (`build_transfer`, `build_path_table`); kritik çarpma parametresi yakınında (foton halkası, mertebe ≥ 2) örnek aralığı ~0,011 M. `mu` yerine kritik değere doğru sıklaşan bir parametre (ör. `log(b − b_c)`) kullan; `path_u`, `rout_crossing` ve `shade_sky` içindeki indeks hesabını buna göre değiştir. Test: `--fov 15` ile `--order-colors` görüntüsünde 2. mertebe halkanın sürekliliği.
-2. **Dışa bakan ışınlar (`mu > 0`).** `trace` içinde `mu` `[-1, 0]` aralığına kırpılıyor; kamera hep deliğe baktığı için şimdilik sorun yok. Serbest bakış (kamerayı delikten çevirme) eklenecekse tablolar `mu ∈ [-1, 1]` olmalı.
-3. **Disk yapısı ve zaman.** Disk şu an pürüzsüz ve durağan. Kepler dönüşüyle kayan yoğunluk/sıcaklık dalgalanmaları (prosedürel gürültü, `Ω = r^-3/2` ile kaydırılmış) ve bir zaman parametresi ekle. Işık yolu gecikmesi için tabloya `t(φ)` eklemek gerekir (`dt/dφ = b / (u² (1 − 2u))`).
-4. **Parlama (bloom).** Doygun bölgeler için doğrusal ışıkta, sRGB kodlamasından önce ayrık Gauss bulanıklığı; ayrı bir çekirdek geçişi gerekir (`render` şu an tek geçişte doğrudan 8 bit yazıyor → önce float tampona yazacak şekilde ayır).
-5. **Gökyüzü üretim süresi.** `make_sky_texture` açılışta ~2 sn sürüyor (yarısı `srgb_encode` ve bulut gürültüsü). `float32`'ye geçir veya `seed`'e göre `.npy` önbelleği ekle (`.gitignore`'a eklemeyi unutma).
-6. **Limb darkening rengi.** Şu an yalnızca parlaklığı ölçekliyor; kenara doğru kızarma yok.
-7. **Kerr.** Kapsam dışı bırakıldı; `u(φ)` düzlemsel yörünge tablosu Kerr'de geçerli değil, ayrı bir integratör ve tablo düzeni gerekir. Büyük iş, ayrı branch.
+1. **Serbest bakış.** `trace`, kameranın tam deliğe baktığını varsayar (`theta = atan(rho)`) ve tablolar `theta ∈ [0, 90°]` kapsar. Kamerayı delikten çevirmek için `theta` ve teğet, genel ışın yönünden hesaplanmalı, `RayGrid` 180°'ye uzatılmalı.
+2. **Diskin yüzey yapısı.** Türbülans yalnızca `(r, ψ)`'ye bağlı olduğundan dış kenarda (rim) dikey çizgiler olarak görünür; yüksekliğe bağlı bir bileşen eklenebilir.
+3. **Kerr.** `u(φ)` düzlemsel yörünge tablosu Kerr'de geçerli değil, ayrı bir integratör ve tablo düzeni gerekir. Büyük iş, ayrı branch.
+
+Limb darkening'in rengi değiştirmemesi eksik değil: elektron saçılmalı atmosferde `1 + 2,06 μ` yasası frekanstan bağımsızdır.
 
 ## Davranış değişiklikleri (kullanıcı geri isteyebilir)
+
+v0.8.0:
+
+- `--path-rays` varsayılanı 16384 → 8192 (satırlar artık kritik ışına doğru sıklaşıyor; toplam tablo belleği aynı, yarısı ışık yol süresi).
+- Kritik ışının 2,5 piksel yakını her zaman 8 × 8 örneklenir.
+- `--snapshot` yalnızca var olan klasöre ve `.png` uzantısına yazar; `nan`, sonsuz ve eksi değerler baştan reddedilir.
+
+v0.7.0:
 
 - Varsayılan renk modu kara cisim, `T_max = 4500 K`; eski görünüme en yakın: `--color-mode classic --background-r 100`.
 - Yıldızlar sonsuzda (eskiden 100 M küre); gökyüzü kutbu disk ekseninde (+y).
 - Gri/klasik modda parlaklık `g⁴` (eskiden `g^2.6`).
 - `-`/`=` pozlama, `,`/`.` sıcaklık (eskiden kalınlık); kalınlık yalnızca `Z`/`X`.
-- `--disk-rin < 6` ve `--camera-r <= --disk-rout` artık reddediliyor.
+- `--disk-rin < 6` ve `--camera-r <= --disk-rout` reddediliyor.

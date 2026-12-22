@@ -3,10 +3,12 @@ import io
 import math
 import os
 import struct
+import sys
 import tempfile
 import unittest
 import zlib
 from contextlib import redirect_stderr, redirect_stdout
+from unittest import mock
 
 import numpy as np
 
@@ -84,6 +86,52 @@ class GeodesicTests(unittest.TestCase):
         self.assertAlmostEqual(phys.radius_at_angle(b, 2.0 * to_periapsis), 30.0, delta=1e-6)
         self.assertIsNone(phys.radius_at_angle(5.0, 20.0))
 
+    def test_travel_time_matches_independent_quadrature(self):
+        for b, phi in ((5.3, 1.0), (8.0, 0.5), (15.0, 0.3)):
+            radius, elapsed = phys.trace_to_angle(b, phi)
+            self.assertAlmostEqual(elapsed, phys.travel_time_quadrature(b, 30.0, radius), delta=1e-7)
+
+    def test_travel_time_limits(self):
+        # Far from the hole it is the path length sqrt(r1^2 - b^2) - sqrt(r2^2 - b^2).
+        b, far, near = 5.0e5, 2.0e6, 1.0e6
+        flat = math.sqrt(far**2 - b**2) - math.sqrt(near**2 - b**2)
+        self.assertAlmostEqual(phys.travel_time_quadrature(b, far, near) / flat, 1.0, delta=1e-5)
+        # A ray winding around the photon sphere needs 3 sqrt(3) M per radian.
+        b = phys.B_CRIT * (1.0 + 1.0e-9)
+        rate = (phys.trace_to_angle(b, 11.0)[1] - phys.trace_to_angle(b, 9.0)[1]) / 2.0
+        self.assertAlmostEqual(rate, phys.B_CRIT, delta=1e-3)
+
+
+class TableLayoutTests(unittest.TestCase):
+    def test_ray_grid_resolves_the_photon_ring(self):
+        grid = phys.RayGrid(30.0, 8192, captured=2048)
+        theta, impact = grid.angles(), grid.impacts()
+        self.assertTrue((np.diff(theta) > 0.0).all())
+        self.assertAlmostEqual(theta[-1], math.pi / 2.0, places=12)
+        self.assertLess(impact[2047], phys.B_CRIT)
+        self.assertGreater(impact[2048], phys.B_CRIT)
+        # The third-order image spans b/b_c - 1 = 8.3e-5 .. 1.7e-4 at a crossing
+        # angle of 90 degrees; rows uniform in cos(theta) missed it entirely.
+        excess = impact / phys.B_CRIT - 1.0
+        self.assertGreater(int(((excess > 8.3e-5) & (excess < 1.7e-4)).sum()), 100)
+
+    def test_ray_grid_position_inverts_the_angles(self):
+        for grid in (phys.RayGrid(30.0, 4096, captured=1024), phys.RayGrid(500.0, 2048)):
+            self.assertTrue(np.allclose(grid.position(grid.angles())[1:], np.arange(1, grid.rays), atol=1e-6))
+            # Neither side interpolates across the critical ray.
+            critical = grid.critical
+            self.assertGreaterEqual(float(grid.position(critical * (1.0 + 1e-9))), grid.captured)
+            if grid.captured:
+                self.assertLessEqual(float(grid.position(critical * (1.0 - 1e-9))), grid.captured - 1)
+
+    def test_rim_lut_matches_periapsis_quadrature(self):
+        lut = phys.build_rim_lut(30.0, 20.0)
+        self.assertEqual(lut[-1], 0.0)  # the radial ray sweeps no angle
+        for s in (0.0, 0.002, 0.01, 0.05, 0.2, 0.5, 0.8):
+            b = phys.rim_impact(20.0) * (1.0 - s * s)
+            reference = phys.angle_to_periapsis(b, 30.0) - (phys.angle_to_periapsis(b, 20.0) if s else 0.0)
+            self.assertAlmostEqual(float(np.interp(s, np.linspace(0.0, 1.0, lut.size), lut)), reference, delta=1e-6)
+
 
 class DiskTests(unittest.TestCase):
     def test_flux_matches_page_thorne_integral(self):
@@ -156,6 +204,54 @@ class DiskTests(unittest.TestCase):
         self.assertAlmostEqual(flux, 1.0, places=8)
 
 
+class TurbulenceTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.lut = phys.build_turbulence_lut()
+        rng = np.random.default_rng(5)
+        cls.radius = np.exp(rng.uniform(math.log(6.0), math.log(20.0), 40000))
+        cls.azimuth = rng.uniform(-math.pi, math.pi, 40000)
+        cls.time = rng.uniform(-5000.0, 5000.0, 40000)
+
+    def test_pattern_statistics(self):
+        self.assertEqual(self.lut.dtype, np.float32)
+        self.assertTrue(np.array_equal(self.lut, phys.build_turbulence_lut()))
+        fluctuation = phys.disk_turbulence(self.lut, self.radius, self.azimuth, self.time)
+        self.assertAlmostEqual(float(fluctuation.mean()), 0.0, delta=0.05)
+        self.assertAlmostEqual(float(fluctuation.std()), 1.0, delta=0.05)
+        # The Novikov-Thorne profile stays the mean flux.
+        self.assertAlmostEqual(float(phys.turbulent_flux_factor(0.5, fluctuation).mean()), 1.0, delta=0.03)
+        around = phys.disk_turbulence(self.lut, self.radius, self.azimuth + 2.0 * math.pi, self.time)
+        self.assertTrue(np.allclose(fluctuation, around, atol=1e-6))
+
+    def test_pattern_rides_on_circular_orbits(self):
+        # Half-way through a lifetime the other generation has zero weight.
+        start, dt = 0.5 * phys.TURBULENCE_LIFETIME, 1.0
+        for sign in (1.0, -1.0):
+            sample = lambda azimuth, t: phys.disk_turbulence(self.lut, self.radius, azimuth, t, sign)
+            before = sample(self.azimuth, start)
+            comoving = sample(self.azimuth + sign * self.radius**-1.5 * dt, start + dt)
+            self.assertLess(float(np.abs(comoving - before).max()), 5.0e-3)
+            self.assertGreater(float(np.abs(sample(self.azimuth, start + dt) - before).max()), 0.1)
+
+
+class BloomTests(unittest.TestCase):
+    def test_uniform_image_and_zero_strength_are_unchanged(self):
+        uniform = np.full((30, 50, 3), 0.7)
+        self.assertTrue(np.allclose(phys.apply_bloom(uniform, 0.4), uniform, atol=1e-12))
+        image = np.random.default_rng(2).uniform(0.0, 0.99, (30, 50, 3))
+        self.assertTrue(np.allclose(phys.apply_bloom(image, 0.0), image, atol=1e-12))
+
+    def test_glare_spreads_light_without_creating_any(self):
+        image = np.zeros((240, 240, 3))
+        image[116:124, 116:124] = 0.95
+        result = phys.apply_bloom(image, 0.3)
+        radiance = lambda c: float(-np.log1p(-c).sum())
+        self.assertAlmostEqual(radiance(result) / radiance(image), 1.0, delta=1e-3)
+        self.assertGreater(result[120, 135, 0], 0.0)
+        self.assertLess(result[120, 120, 0], image[120, 120, 0])
+
+
 class ColourTests(unittest.TestCase):
     def test_blackbody_follows_the_planckian_locus(self):
         # Reference chromaticities of the Planckian locus (CIE 1931 2 deg).
@@ -197,6 +293,11 @@ class ColourTests(unittest.TestCase):
         self.assertEqual(lut.shape, (256,))
         self.assertEqual(lut[0], 0.0)
         self.assertEqual(lut[255], 1.0)
+
+    def test_fast_encode_is_within_one_code(self):
+        values = np.random.default_rng(3).uniform(-0.1, 1.1, 200000).astype(np.float32) ** 3
+        exact = np.rint(phys.srgb_encode(values) * 255.0)
+        self.assertLessEqual(float(np.abs(phys.srgb_encode_8bit(values) - exact).max()), 1.0)
 
 
 class SkyTests(unittest.TestCase):
@@ -255,6 +356,40 @@ class CommandLineTests(unittest.TestCase):
         self.assertEqual(view.color_mode, 0)
         self.assertAlmostEqual(view.pitch, math.radians(5.0))
         self.assertEqual(view.ssaa, 2)
+
+    def test_animation_and_bloom_flags(self):
+        view = tracer.view_from_args(self.parse())
+        self.assertEqual((view.turbulence, view.bloom, view.time), (0.0, 0.0, 0.0))
+        view = tracer.view_from_args(self.parse("--turbulence", "--bloom", "--time", "-40"))
+        self.assertEqual((view.turbulence, view.bloom, view.time),
+                         (tracer.DEFAULT_TURBULENCE, tracer.DEFAULT_BLOOM, -40.0))
+        self.assertEqual(self.parse("--turbulence", "0.8").turbulence, 0.8)
+
+    def test_bad_numbers_and_paths_are_rejected_before_rendering(self):
+        for argv in ("--camera-r nan", "--step nan", "--exposure inf", "--start-elevation nan", "--background-r nan",
+                     "--start-elevation 91", "--fps-limit -5", "--seed -1", "--window-width 0", "--render-width 100000",
+                     "--path-rays 100000000", "--path-phi-max 1e6", "--turbulence 3", "--bloom -0.1", "--time inf",
+                     "--snapshot no/such/folder/x.png", "--snapshot x.jpg"):
+            with self.subTest(argv), self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
+                self.parse(*argv.split())
+        self.parse("--background-r", "inf", "--fps-limit", "0")
+
+    def test_missing_gpu_packages_give_a_readable_message(self):
+        with tempfile.TemporaryDirectory() as folder, mock.patch.dict(sys.modules, {"cupy": None}):
+            with self.assertRaises(SystemExit) as caught:
+                tracer.main(["--snapshot", os.path.join(folder, "x.png")])
+        self.assertIn("requirements.txt", str(caught.exception))
+
+    def test_struct_record_follows_c_alignment(self):
+        record = tracer.struct_dtype("struct S{ const float* p; int a,b; // note; with, marks\n float v[3]; unsigned char* q; };")
+        self.assertEqual([record.fields[name][1] for name in ("p", "a", "b", "v", "q")], [0, 8, 12, 16, 32])
+        self.assertEqual(record.itemsize, 40)
+
+    def test_hud_lines_fit_the_window(self):
+        width = lambda text: 9 * len(text)
+        lines = tracer.wrap_segments(tracer.HELP_SEGMENTS, width, 600)
+        self.assertTrue(all(width(line) <= 600 for line in lines))
+        self.assertEqual(" | ".join(lines), " | ".join(tracer.HELP_SEGMENTS))
 
     def test_validation_suite_passes(self):
         with redirect_stdout(io.StringIO()) as output:

@@ -2,12 +2,14 @@
 
 Everything in this module is plain NumPy so it can be imported and tested
 without CUDA or pygame.  The GPU renderer does not re-derive these formulas:
-the disk flux profile, the blackbody colour table and the sRGB decode table
-are computed here and uploaded as lookup tables, so the unit tests exercise
-the numbers the kernel actually uses.
+the disk flux profile, the outer-rim crossing angles, the turbulence pattern,
+the blackbody colour table and the sRGB decode table are computed here and
+uploaded as lookup tables, so the unit tests exercise the numbers the kernel
+actually uses.
 """
 from __future__ import annotations
 
+import dataclasses
 import functools
 import math
 
@@ -53,6 +55,71 @@ def impact_parameter(camera_radius: float, mu: float) -> float:
     """
     sin_theta = math.sqrt(max(0.0, 1.0 - mu * mu))
     return camera_radius * sin_theta / math.sqrt(1.0 - 2.0 / camera_radius)
+
+
+def critical_angle(camera_radius: float) -> float:
+    """Angle between the inward radial direction and the critical ray, i.e.
+    the angular radius of the shadow for a static observer (Synge 1966)."""
+    return math.asin(B_CRIT * math.sqrt(1.0 - 2.0 / camera_radius) / camera_radius)
+
+
+# Table row closest to the critical ray, as a fraction of its angle.  Image
+# orders up to 4 lie outside it; float32 pixel angles resolve little more.
+RAY_GRID_FLOOR = 1.0e-6
+
+
+@dataclasses.dataclass(frozen=True)
+class RayGrid:
+    """Rows of a geodesic table, labelled by the angle ``theta`` between a ray
+    and the inward radial direction (0 to 90 degrees).
+
+    Each further image of the disk or the sky is squeezed about e^pi = 23
+    times closer to the critical ray, so rows are evenly spaced in
+    ln|theta - theta_c|: first ``captured`` rows inside the shadow, then the
+    escaping ones.  The kernel repeats only :meth:`position`.
+    """
+    camera_radius: float
+    rays: int
+    captured: int = 0
+
+    @property
+    def critical(self) -> float:
+        return critical_angle(self.camera_radius)
+
+    @property
+    def floor(self) -> float:
+        return RAY_GRID_FLOOR * self.critical
+
+    @property
+    def captured_scale(self) -> float:
+        """Rows per unit of ln|theta - theta_c| inside the shadow."""
+        return max(0, self.captured - 1) / -math.log(RAY_GRID_FLOOR)
+
+    @property
+    def escaping_scale(self) -> float:
+        """Rows per unit of ln|theta - theta_c| outside the shadow."""
+        return (self.rays - self.captured - 1) / math.log((0.5 * math.pi - self.critical) / self.floor)
+
+    def angles(self) -> np.ndarray:
+        rows = np.arange(self.rays, dtype=float)
+        inside = rows < self.captured
+        distance = np.empty(self.rays)
+        distance[inside] = -np.exp((self.captured - 1 - rows[inside]) / max(self.captured_scale, 1.0e-30))
+        distance[~inside] = np.exp((rows[~inside] - self.captured) / self.escaping_scale)
+        # An exactly radial ray sweeps no orbital angle; keep row 0 just off it.
+        return np.clip(self.critical + self.floor * distance, 1.0e-9, 0.5 * math.pi)
+
+    def impacts(self) -> np.ndarray:
+        """Impact parameter of every row."""
+        return self.camera_radius * np.sin(self.angles()) / math.sqrt(1.0 - 2.0 / self.camera_radius)
+
+    def position(self, theta):
+        """Fractional row of a ray; never interpolates across the critical ray."""
+        d = np.asarray(theta, dtype=float) - self.critical
+        x = np.log(np.maximum(1.0, np.abs(d) / self.floor))
+        return np.where(d < 0.0,
+                        np.maximum(0.0, self.captured - 1 - x * self.captured_scale),
+                        np.minimum(self.rays - 1.0, self.captured + x * self.escaping_scale))
 
 
 def periapsis_radius(impact: float) -> float:
@@ -159,16 +226,25 @@ def integrate_null_geodesic(
     return result(False, steps * step)
 
 
-def radius_at_angle(
+def trace_to_angle(
     impact_parameter: float,
     phi: float,
     camera_radius: float = 30.0,
     step: float = 0.001,
-) -> float | None:
+) -> tuple[float, float] | None:
     """Radius of an inward ray after sweeping orbital angle ``phi`` from the
-    camera, or ``None`` if it has already been captured or has escaped."""
+    camera and the coordinate time the light needs for that stretch, or
+    ``None`` if the ray has already been captured or has escaped.
+
+    With unit energy, dt/dlambda = 1/(1 - 2u) and dphi/dlambda = b u^2, hence
+    dt/dphi = 1 / (b u^2 (1 - 2u)); it is integrated with Simpson's rule.
+    """
+    def time_rate(u: float) -> float:
+        return 1.0 / (impact_parameter * u * u * (1.0 - 2.0 * u))
+
     u = 1.0 / camera_radius
     v = math.sqrt(max(0.0, 1.0 / impact_parameter**2 - u * u + 2.0 * u**3))
+    elapsed = 0.0
     whole = int(phi / step)
     for i in range(whole + 1):
         h = step if i < whole else phi - whole * step
@@ -179,11 +255,61 @@ def radius_at_angle(
         k3u, k3v = v3, 3.0 * u3 * u3 - u3
         u4, v4 = u + h * k3u, v + h * k3v
         k4u, k4v = v4, 3.0 * u4 * u4 - u4
-        u += (h / 6.0) * (k1u + 2.0 * k2u + 2.0 * k3u + k4u)
-        v += (h / 6.0) * (k1v + 2.0 * k2v + 2.0 * k3v + k4v)
-        if u >= 1.0 / HORIZON_R or u <= 0.0:
+        new_u = u + (h / 6.0) * (k1u + 2.0 * k2u + 2.0 * k3u + k4u)
+        new_v = v + (h / 6.0) * (k1v + 2.0 * k2v + 2.0 * k3v + k4v)
+        if new_u >= 1.0 / HORIZON_R or new_u <= 0.0:
             return None
-    return 1.0 / u
+        middle = 0.5 * (u + new_u) + 0.125 * h * (v - new_v)
+        elapsed += (h / 6.0) * (time_rate(u) + 4.0 * time_rate(middle) + time_rate(new_u))
+        u, v = new_u, new_v
+    return 1.0 / u, elapsed
+
+
+def radius_at_angle(
+    impact_parameter: float,
+    phi: float,
+    camera_radius: float = 30.0,
+    step: float = 0.001,
+) -> float | None:
+    """Radius part of :func:`trace_to_angle`."""
+    traced = trace_to_angle(impact_parameter, phi, camera_radius, step)
+    return None if traced is None else traced[0]
+
+
+def _inward_quadrature(impact, from_radius: float, to_radius: float, integrand, nodes: int = 256):
+    """Integral of integrand(u) * b du / sqrt(1 - b^2 (u^2 - 2u^3)) along the
+    inward leg between two radii.  Substituting u = u_to - (u_to - u_from) t^2
+    keeps it finite when ``to_radius`` is the periapsis."""
+    b = np.asarray(impact, dtype=float)[..., None]
+    x, w = np.polynomial.legendre.leggauss(nodes)
+    t, w = 0.5 * (x + 1.0), 0.5 * w
+    u_to = 1.0 / to_radius
+    span = u_to - 1.0 / from_radius
+    u = u_to - span * t * t
+    radial = np.sqrt(np.maximum(1.0e-300, 1.0 - b * b * (u * u - 2.0 * u**3)))
+    return np.sum(w * integrand(u) * 2.0 * span * t * b / radial, axis=-1)
+
+
+def travel_time_quadrature(impact: float, from_radius: float, to_radius: float) -> float:
+    """Coordinate light travel time along the inward leg between two radii,
+    independent of the RK4 integrator."""
+    return float(_inward_quadrature(impact, from_radius, to_radius,
+                                    lambda u: 1.0 / (impact * u * u * (1.0 - 2.0 * u))))
+
+
+def rim_impact(rim_radius: float) -> float:
+    """Impact parameter whose periapsis is ``rim_radius``: rays beyond it
+    never reach that radius."""
+    return rim_radius / math.sqrt(1.0 - 2.0 / rim_radius)
+
+
+def build_rim_lut(camera_radius: float, rim_radius: float, samples: int = 2048) -> np.ndarray:
+    """Orbital angle at which a ray first reaches the disk's outer radius, on a
+    uniform grid of s = sqrt(1 - b / rim_impact).  The angle has a square-root
+    singularity at the tangent ray s = 0 and is smooth in s."""
+    s = np.linspace(0.0, 1.0, samples)
+    impact = rim_impact(rim_radius) * (1.0 - s * s)
+    return _inward_quadrature(impact, camera_radius, rim_radius, np.ones_like).astype(np.float32)
 
 
 # --------------------------------------------------------------------------
@@ -293,6 +419,74 @@ def limb_darkening(cosine: float) -> float:
 
 
 # --------------------------------------------------------------------------
+# Disk turbulence
+# --------------------------------------------------------------------------
+
+# A pattern frozen into the gas would be wound up without limit by the
+# differential rotation, so it is replaced every TURBULENCE_LIFETIME (in M).
+TURBULENCE_LIFETIME = 200.0
+# The table is periodic in ln r as well as in azimuth.
+TURBULENCE_LN_R_PERIOD = math.pi
+# Odd multipliers that scatter successive generations over the periodic table.
+TURBULENCE_HASH = (2654435769, 3242174889)
+
+
+def build_turbulence_lut(seed: int = 7, radial: int = 512, azimuthal: int = 1024) -> np.ndarray:
+    """Gaussian random field over (ln r, azimuth) with zero mean and unit
+    variance.  It is isotropic on the disk surface and has a Kolmogorov
+    spectrum (2-D power ~ k^-8/3) below an outer scale of about r."""
+    white = np.random.default_rng([seed, 1]).standard_normal((radial, azimuthal))
+    k_radial = np.fft.fftfreq(radial, 1.0 / radial) * 2.0 * math.pi / TURBULENCE_LN_R_PERIOD
+    k_azimuthal = np.fft.rfftfreq(azimuthal, 1.0 / azimuthal)
+    k_squared = k_radial[:, None] ** 2 + k_azimuthal[None, :] ** 2
+    amplitude = (1.0 + k_squared / 6.0**2) ** (-2.0 / 3.0)
+    amplitude[0, 0] = 0.0
+    field = np.fft.irfft2(np.fft.rfft2(white) * amplitude, s=white.shape)
+    return (field / field.std()).astype(np.float32)
+
+
+def _sample_turbulence(lut: np.ndarray, ln_r, azimuth, generation):
+    offsets = [(generation * multiplier % 2**32) / 2.0**32 for multiplier in TURBULENCE_HASH]
+    x = (ln_r / TURBULENCE_LN_R_PERIOD + offsets[0]) * lut.shape[0]
+    y = (azimuth / (2.0 * math.pi) + offsets[1]) * lut.shape[1]
+    i, j = np.floor(x).astype(np.int64), np.floor(y).astype(np.int64)
+    fx, fy = x - i, y - j
+    i0, i1 = i % lut.shape[0], (i + 1) % lut.shape[0]
+    j0, j1 = j % lut.shape[1], (j + 1) % lut.shape[1]
+    return ((lut[i0, j0] * (1.0 - fy) + lut[i0, j1] * fy) * (1.0 - fx)
+            + (lut[i1, j0] * (1.0 - fy) + lut[i1, j1] * fy) * fx)
+
+
+def disk_turbulence(lut: np.ndarray, radius, azimuth, emission_time, rotation_sign: float = 1.0):
+    """Unit-variance fluctuation at a point of the disk at coordinate time
+    ``emission_time``.  Azimuth runs from +z towards +x (right-handed about +y).
+
+    Two generations of the pattern, half a lifetime apart, ride on the
+    circular orbits (dpsi/dt = Omega) and are cross-faded; shear winds each
+    of them into trailing spirals before it is replaced.
+    """
+    radius = np.asarray(radius, dtype=float)
+    omega = rotation_sign * radius**-1.5
+    total = variance = 0.0
+    for layer in (0, 1):
+        phase = np.asarray(emission_time, dtype=float) / TURBULENCE_LIFETIME + 0.5 * layer
+        cycle = np.floor(phase)
+        age = phase - cycle
+        weight = np.sin(math.pi * age) ** 2
+        generation = 2 * cycle.astype(np.int64) + layer
+        total = total + weight * _sample_turbulence(
+            lut, np.log(radius), azimuth - omega * age * TURBULENCE_LIFETIME, generation)
+        variance = variance + weight * weight
+    return total / np.sqrt(variance)
+
+
+def turbulent_flux_factor(sigma: float, fluctuation):
+    """Log-normal flux modulation with unit mean, so that the Novikov-Thorne
+    profile stays the average flux."""
+    return np.exp(sigma * fluctuation - 0.5 * sigma * sigma)
+
+
+# --------------------------------------------------------------------------
 # Colour
 # --------------------------------------------------------------------------
 
@@ -380,9 +574,85 @@ def srgb_decode(encoded):
     return np.where(c <= 0.04045, c / 12.92, np.power((c + 0.055) / 1.055, 2.4))
 
 
+@functools.lru_cache(maxsize=1)
+def _srgb_encode_table() -> np.ndarray:
+    return np.rint(srgb_encode(np.linspace(0.0, 1.0, 1 << 17)) * 255.0).astype(np.uint8)
+
+
+def srgb_encode_8bit(linear: np.ndarray) -> np.ndarray:
+    """Fast 8-bit sRGB encode of a float32 image through a 2^17-entry table;
+    at most one code away from rounding :func:`srgb_encode`."""
+    table = _srgb_encode_table()
+    return table[(np.clip(linear, 0.0, 1.0) * np.float32(table.size - 1) + np.float32(0.5)).astype(np.int32)]
+
+
 def srgb_decode_lut() -> np.ndarray:
     """256-entry table turning 8-bit sRGB texels into linear light."""
     return np.asarray(srgb_decode(np.arange(256) / 255.0), dtype=np.float32)
+
+
+def _upsample_index(size: int, low_size: int, periodic: bool = False):
+    """Neighbours and weight that linearly interpolate ``size`` pixel centres
+    from ``low_size`` samples covering the same extent."""
+    x = (np.arange(size) + 0.5) * low_size / size - 0.5
+    if not periodic:
+        x = np.clip(x, 0.0, low_size - 1.0)
+    i = np.floor(x).astype(np.int64)
+    after = (i + 1) % low_size if periodic else np.minimum(i + 1, low_size - 1)
+    return i % low_size, after, (x - i).astype(np.float32)
+
+
+# --------------------------------------------------------------------------
+# Bloom
+# --------------------------------------------------------------------------
+
+BLOOM_DOWNSAMPLE = 4
+# Gaussian widths of the glare, as fractions of the image height.
+BLOOM_WIDTHS = (0.004, 0.012, 0.036)
+
+
+def bloom_weights(height: int) -> list[np.ndarray]:
+    """One-sided Gaussian weights (centre first) in downsampled pixels."""
+    result = []
+    for width in BLOOM_WIDTHS:
+        sigma = max(width * height / BLOOM_DOWNSAMPLE, 1.0e-3)
+        result.append(np.exp(-0.5 * (np.arange(math.ceil(3.0 * sigma) + 1) / sigma) ** 2).astype(np.float32))
+    return result
+
+
+def apply_bloom(display_linear: np.ndarray, strength: float) -> np.ndarray:
+    """Reference for the GPU bloom pass on an (h, w, 3) display-linear image.
+
+    Glare scatters light, so it acts on radiance: the exposure curve
+    c = 1 - exp(-L) is undone, a fraction ``strength`` of L is spread over the
+    mean of three Gaussians, and the curve is applied again.  Weights are
+    renormalised at the borders, so a uniform image is unchanged.
+    """
+    n = BLOOM_DOWNSAMPLE
+    radiance = -np.log1p(-np.minimum(np.asarray(display_linear, dtype=float), 0.999999))
+    height, width, _ = radiance.shape
+    low = np.array([[radiance[y:y + n, x:x + n].mean(axis=(0, 1)) for x in range(0, width, n)]
+                    for y in range(0, height, n)])
+
+    def blur(image, weights, axis):
+        distance = np.abs(np.subtract.outer(np.arange(image.shape[axis]), np.arange(image.shape[axis])))
+        matrix = np.where(distance < len(weights), weights[np.minimum(distance, len(weights) - 1)], 0.0)
+        matrix /= matrix.sum(axis=1, keepdims=True)
+        return np.moveaxis(np.tensordot(matrix, image, axes=(1, axis)), 0, axis)
+
+    halo = np.mean([blur(blur(low, w, 1), w, 0) for w in bloom_weights(height)], axis=0)
+
+    def bilinear(size, low_size):
+        x = np.clip((np.arange(size) + 0.5) / n - 0.5, 0.0, low_size - 1.0)
+        i = np.minimum(x.astype(int), max(low_size - 2, 0))
+        return i, np.minimum(i + 1, low_size - 1), x - i
+
+    y0, y1, fy = bilinear(height, low.shape[0])
+    x0, x1, fx = bilinear(width, low.shape[1])
+    fy, fx = fy[:, None, None], fx[None, :, None]
+    spread = ((halo[y0][:, x0] * (1.0 - fx) + halo[y0][:, x1] * fx) * (1.0 - fy)
+              + (halo[y1][:, x0] * (1.0 - fx) + halo[y1][:, x1] * fx) * fy)
+    return -np.expm1(-(radiance + strength * (spread - radiance)))
 
 
 # --------------------------------------------------------------------------
@@ -424,8 +694,9 @@ def make_sky_texture(
     galaxy = _galactic_frame()
     image = np.zeros((height, width, 3), dtype=np.float32)
 
-    # --- diffuse Milky Way glow, built at half resolution -------------------
-    gh, gw = height // 2, width // 2
+    # --- diffuse Milky Way glow: smooth, so a 1024-wide grid resolves it ------
+    shrink = max(1, width // 1024)
+    gh, gw = height // shrink, width // shrink
     lat = (0.5 - (np.arange(gh) + 0.5) / gh) * math.pi
     lon = ((np.arange(gw) + 0.5) / gw - 0.5) * 2.0 * math.pi
     cos_lat = np.cos(lat)[:, None]
@@ -438,6 +709,9 @@ def make_sky_texture(
     gal_lat = np.arcsin(np.clip(gal[..., 2], -1.0, 1.0))
     gal_lon = np.arctan2(gal[..., 1], gal[..., 0])
 
+    sin_lat, sin_lon, cos_lon = (f.astype(np.float32) for f in (np.sin(lat)[:, None], np.sin(lon), np.cos(lon)))
+    cos_lat = cos_lat.astype(np.float32)
+
     def cloud_noise(octaves: int, base_frequency: float) -> np.ndarray:
         # Sum of plane waves on the unit sphere: seamless, no pole artefacts.
         total = np.zeros((gh, gw), dtype=np.float32)
@@ -448,7 +722,10 @@ def make_sky_texture(
             for _ in range(4):
                 k = rng.normal(size=3)
                 k *= frequency / np.linalg.norm(k)
-                total += amplitude * np.cos(direction @ k.astype(np.float32) + rng.uniform(0, 2 * math.pi))
+                kx, ky, kz = k.astype(np.float32)
+                phase = np.float32(rng.uniform(0, 2 * math.pi))
+                total += np.float32(amplitude) * np.cos(
+                    cos_lat * (kx * sin_lon + kz * cos_lon) + (ky * sin_lat + phase))
                 norm += amplitude
         return 0.5 + 0.5 * total / (0.45 * norm)
 
@@ -458,15 +735,6 @@ def make_sky_texture(
     bulge = 1.0 + 1.6 * np.exp(-(gal_lon / math.radians(38.0)) ** 2 - (gal_lat / math.radians(14.0)) ** 2)
     lane = 1.0 - 0.75 * np.exp(-(gal_lat / math.radians(2.6)) ** 2) * np.clip(dust * 1.2 - 0.25, 0.0, 1.0)
     glow = 0.030 * band * bulge * (0.35 + 0.65 * clouds) * lane + 0.0012
-    glow = np.repeat(np.repeat(glow, 2, axis=0), 2, axis=1)[:height, :width]
-    for axis, wrap in ((1, True), (0, False)):
-        before = np.roll(glow, 1, axis=axis)
-        after = np.roll(glow, -1, axis=axis)
-        if not wrap:
-            before[0], after[-1] = glow[0], glow[-1]
-        glow = 0.25 * before + 0.5 * glow + 0.25 * after
-    image += glow[..., None] * np.array([1.0, 0.93, 0.84], dtype=np.float32)
-
     # --- stars ----------------------------------------------------------------
     n_field = int(stars * 0.68)
     n_disk = stars - n_field
@@ -484,8 +752,11 @@ def make_sky_texture(
     magnitude_above_limit = -np.log10(rng.uniform(1.0 / stars, 1.0, stars)) / 0.45
     amplitude = 0.022 * 10.0 ** (0.4 * magnitude_above_limit)
     temperature = np.clip(np.exp(rng.normal(math.log(5800.0), 0.38, stars)), 2800.0, 26000.0)
-    colour = blackbody_linear_srgb(temperature)
-    colour /= colour.max(axis=1, keepdims=True)
+    # Colours vary slowly with temperature: interpolate 256 spectra.
+    ln_t = np.linspace(math.log(2800.0), math.log(26000.0), 256)
+    palette = blackbody_linear_srgb(np.exp(ln_t))
+    palette /= palette.max(axis=1, keepdims=True)
+    colour = np.stack([np.interp(np.log(temperature), ln_t, channel) for channel in palette.T], axis=-1)
     colour = 0.4 + 0.6 * colour
 
     # Stars brighter than full scale get a wider PSF instead of clipping.
@@ -519,4 +790,13 @@ def make_sky_texture(
                 np.add.at(image, (row[hit], (s_xi[hit] + dx) % width),
                           (weight[hit, None] * s_colour[hit]).astype(np.float32))
 
-    return np.rint(srgb_encode(image) * 255.0).astype(np.uint8)
+    y0, y1, fy = _upsample_index(height, gh)
+    x0, x1, fx = _upsample_index(width, gw, periodic=True)
+    tint = np.array([1.0, 0.93, 0.84], dtype=np.float32)
+    texture = np.empty((height, width, 3), dtype=np.uint8)
+    for top in range(0, height, 64):  # blocks that fit the CPU cache
+        rows = slice(top, top + 64)
+        coarse = glow[y0[rows]] * (1.0 - fy[rows, None]) + glow[y1[rows]] * fy[rows, None]
+        fine = coarse[:, x0] * (1.0 - fx) + coarse[:, x1] * fx
+        texture[rows] = srgb_encode_8bit(image[rows] + fine[..., None] * tint)
+    return texture
